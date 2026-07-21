@@ -96,6 +96,13 @@ def _is_transient(exc: Exception) -> bool:
     # SpotifyException with 5xx or 429 status
     if isinstance(exc, SpotifyException) and exc.http_status in (429, 500, 502, 503, 504):
         return True
+    # Spurious 401 ("Access token missing") / 403 ("Insufficient client scope")
+    # happen during Spotify API incidents even with a valid, fully-scoped token
+    # (seen 2026-07-21, the day after refresh-token expiry enforcement began).
+    # A real scope problem persists and still surfaces via the poll failure
+    # streak email.
+    if isinstance(exc, SpotifyException) and exc.http_status in (401, 403):
+        return True
     return False
 
 
@@ -349,8 +356,69 @@ Error:
 
 Please check the logs and fix the issue.
 """
-    
+
     send_email(config, subject, body)
+
+
+# Poll runs every minute from cron, so a Spotify-side outage would send an
+# email per cycle. Instead, count consecutive failures and email once the
+# streak reaches ~15 minutes, then remind every ~6 hours while it persists.
+POLL_STREAK_EMAIL_AT = 15
+POLL_STREAK_EMAIL_REPEAT = 360
+
+
+def get_poll_streak_path() -> Path:
+    """Return path to the consecutive poll-failure streak file."""
+    return get_state_dir() / "poll-failure-streak.json"
+
+
+def record_poll_failure(error: Exception) -> Dict[str, Any]:
+    """Increment the consecutive poll-failure streak. Returns streak state."""
+    path = get_poll_streak_path()
+    streak: Dict[str, Any] = {}
+    try:
+        if path.exists():
+            with open(path, "r", encoding="utf-8") as f:
+                streak = json.load(f)
+    except Exception:
+        streak = {}
+    streak["count"] = int(streak.get("count") or 0) + 1
+    if not streak.get("first_failure"):
+        streak["first_failure"] = datetime.now().astimezone().isoformat(timespec="seconds")
+    streak["last_error"] = f"{type(error).__name__}: {error}"
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(streak, f, indent=2)
+    except Exception:
+        pass
+    return streak
+
+
+def clear_poll_failure_streak() -> None:
+    """Remove the streak file after a successful poll."""
+    try:
+        path = get_poll_streak_path()
+        if path.exists():
+            path.unlink()
+    except Exception:
+        pass
+
+
+def maybe_send_poll_streak_email(config: Dict[str, Any], streak: Dict[str, Any]) -> None:
+    """Email about a persistent poll-failure streak at escalation thresholds."""
+    count = streak.get("count", 0)
+    past_threshold = count - POLL_STREAK_EMAIL_AT
+    if past_threshold != 0 and not (past_threshold > 0 and past_threshold % POLL_STREAK_EMAIL_REPEAT == 0):
+        return
+    error = (
+        f"{streak.get('last_error', 'unknown')}\n\n"
+        f"Polling has failed {count} times in a row "
+        f"(since {streak.get('first_failure', 'unknown')}).\n"
+        "Spurious 401/403 or 429/5xx errors are usually a Spotify-side incident "
+        "and resolve on their own; the script keeps retrying every minute and "
+        "will email again if the outage persists."
+    )
+    send_failure_email(config, error, context=f"--poll ({count} consecutive failures)")
 
 
 # =============================================================================
@@ -2557,28 +2625,38 @@ Examples:
               file=sys.stderr)
         return 0
 
-    # Authenticate
-    sp = get_spotify_client()
-    
-    if verbose:
-        user = get_current_user_display(sp)
-        print(f"Authenticated as: {user}\n")
-    
-    # Execute mode
+    # Poll mode: auth is inside the try so transient token-endpoint errors
+    # are also handled quietly.
     if args.poll:
         try:
+            sp = get_spotify_client()
+            if verbose:
+                print(f"Authenticated as: {get_current_user_display(sp)}\n")
             poll_listening_history(sp, config, verbose=verbose)
         except TRANSIENT_ERRORS as e:
             if _is_transient(e):
                 # Transient error after retries exhausted — exit cleanly.
-                # Next cron invocation (in ~60s) will try again; no error email.
-                print(f"⚠ Transient error during poll, will retry next cycle: {e}",
+                # Next cron invocation (in ~60s) will try again; email only
+                # once the failure streak escalates.
+                streak = record_poll_failure(e)
+                print(f"⚠ Transient error during poll (failure #{streak['count']} "
+                      f"in a row), will retry next cycle: {e}",
                       file=sys.stderr)
+                maybe_send_poll_streak_email(config, streak)
                 return 0
             raise
+        clear_poll_failure_streak()
         return 0
-    
-    elif args.status:
+
+    # Authenticate
+    sp = get_spotify_client()
+
+    if verbose:
+        user = get_current_user_display(sp)
+        print(f"Authenticated as: {user}\n")
+
+    # Execute mode
+    if args.status:
         # Implicitly poll first to get fresh data (unless --no-poll)
         if not args.no_poll:
             if verbose:
