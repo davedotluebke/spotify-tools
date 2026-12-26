@@ -312,8 +312,25 @@ CRON_TZ=America/New_York
 
 ### Pending: Amazon Linux 2 → 2023 migration (do this soon)
 
-The production server (`ec2-user@3.212.138.180`, repo at `~/src/spotify-tools`)
-runs **Amazon Linux 2, which reaches end-of-life June 2026**. Plan to migrate the
+The production server is an EC2 instance (repo at `~/src/spotify-tools`, logs in
+`~/logs/` and `~/.spotify-tools/<profile>/cron.log`). Its instance ID, address
+and SSH details are kept out of this public repo.
+
+Access notes (2026-10-21):
+- SSH to the box currently fails with "Permission denied (publickey)" because the
+  key its SSH alias points at is missing from the Mac. Locate that key (or
+  authorize a new one on the server) and fix the `IdentityFile` path.
+- Until then, AWS Systems Manager Run Command works:
+  `aws ssm send-command --profile <aws-profile> --instance-ids <instance-id>
+  --document-name AWS-RunShellScript --parameters 'commands=[...]'`, then
+  `aws ssm get-command-invocation`. Commands run as root; use `sudo -u <user>`
+  for `git` (dubious-ownership check) and `pip`.
+- Poll logs are written with `-q`, so they contain only errors and no timestamps.
+  To date an incident, use `~/.spotify-tools[/<profile>]/retry-log.json`, which
+  has UTC timestamps per retry.
+
+It runs **Amazon Linux 2, which reached end-of-life in June 2026** (the box
+showed 617 days of uptime on 2026-10-21). Plan to migrate the
 whole box to **Amazon Linux 2023**, and treat that as the moment to upgrade all
 runtime components together:
 
