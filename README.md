@@ -170,7 +170,7 @@ Configuration is stored at `~/.spotify-tools/config.json`. Created automatically
 
 | Setting | Description |
 |---------|-------------|
-| `playlist_name` | Name of your playlist (auto-created if doesn't exist). If it contains a year like "2026", that's used for day counting. |
+| `playlist_name` | Name of your playlist (auto-created if doesn't exist). If it contains a year like "2026", that's used for day counting, and the profile switches to a new playlist each January (see [New Year Rollover](#new-year-rollover)). |
 | `playlist_id` | Auto-populated after first lookup |
 | `timezone` | Your timezone for day calculations |
 | `day_boundary_hour` | Hour when a new day starts (default 4 = 4am). For night owls who stay up past midnight. |
@@ -329,6 +329,14 @@ This means:
 ### Day Boundary
 
 By default, a new "day" starts at 4am (`day_boundary_hour`). This handles night owls who stay up past midnight. If you run finalize at 2am on Jan 4, it still targets Jan 3's count, and picks from what you listened to between 4am on Jan 3 and then.
+
+### New Year Rollover
+
+If `playlist_name` contains the playlist's year, the first `--finalize` (or `--status`) of the new year, after `day_boundary_hour` on Jan 1, switches the profile to a playlist with the new year in its name. It uses a playlist with exactly that name if you already made one, and creates it otherwise. `config.json` is updated with the new name and ID, and `year_start_date` is cleared.
+
+- The old playlist is not touched again, so songs missing from it on Jan 1 are not filled in.
+- The cooldown only looks at the current playlist, so it starts fresh each January.
+- Names without a year never roll over. Neither do names whose year isn't the playlist year, such as "Class of 2020" with a `year_start_date` in 2026.
 
 ### Selection Algorithm
 

@@ -248,6 +248,33 @@ def get_year_start_date(config: Dict[str, Any]) -> date:
     return date(datetime.now(tz).year, 1, 1)
 
 
+def get_rolled_over_config(config: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """
+    Return the config for the new year's playlist, or None if no rollover is due.
+    
+    A rollover is due once the effective date is past the year in the playlist
+    name, so a late-night run before day_boundary_hour on Jan 1 still belongs to
+    the old year. Names without a year never roll over, nor do names whose year
+    isn't the playlist year (year_start_date is set to some other year).
+    """
+    match = re.search(r'\b(20\d{2})\b', config.get("playlist_name") or "")
+    if not match:
+        return None
+    
+    name_year = int(match.group(1))
+    current_year = get_effective_date(config).year
+    if name_year >= current_year or get_year_start_date(config).year != name_year:
+        return None
+    
+    name = config["playlist_name"]
+    return dict(
+        config,
+        playlist_name=f"{name[:match.start()]}{current_year}{name[match.end():]}",
+        playlist_id=None,
+        year_start_date=None,
+    )
+
+
 def get_effective_date(config: Dict[str, Any]) -> date:
     """
     Get the "effective date" for playlist targeting.
@@ -1103,12 +1130,13 @@ def get_snapshot_path() -> Path:
     return get_state_dir() / "playlist-snapshot.json"
 
 
-def find_playlist_by_name(sp, name: str) -> Optional[Dict[str, Any]]:
+def find_playlist_by_name(sp, name: str, exact: bool = False) -> Optional[Dict[str, Any]]:
     """
     Find a playlist by name in the current user's playlists.
     
     Returns the playlist object if found, None otherwise.
-    Prefers exact case-insensitive match; falls back to partial match.
+    Prefers exact case-insensitive match; falls back to partial match unless
+    exact is True.
     """
     name_lower = name.lower().strip()
     candidate = None
@@ -1119,7 +1147,7 @@ def find_playlist_by_name(sp, name: str) -> Optional[Dict[str, Any]]:
             pl_name = pl.get("name", "").lower().strip()
             if pl_name == name_lower:
                 return pl  # Exact match
-            if candidate is None and name_lower in pl_name:
+            if not exact and candidate is None and name_lower in pl_name:
                 candidate = pl  # Partial match fallback
         
         if results.get("next"):
@@ -1130,7 +1158,12 @@ def find_playlist_by_name(sp, name: str) -> Optional[Dict[str, Any]]:
     return candidate
 
 
-def get_playlist_id(sp, config: Dict[str, Any], create_if_missing: bool = True) -> Optional[str]:
+def get_playlist_id(
+    sp,
+    config: Dict[str, Any],
+    create_if_missing: bool = True,
+    exact: bool = False,
+) -> Optional[str]:
     """
     Get the playlist ID, looking it up by name if not cached.
     
@@ -1147,18 +1180,19 @@ def get_playlist_id(sp, config: Dict[str, Any], create_if_missing: bool = True) 
     if not playlist_name:
         return None
     
-    playlist = find_playlist_by_name(sp, playlist_name)
+    playlist = find_playlist_by_name(sp, playlist_name, exact=exact)
     
     # Create playlist if it doesn't exist
     if not playlist and create_if_missing:
         print(f"📝 Playlist '{playlist_name}' not found, creating it...")
-        user_id = retry_on_timeout(lambda: sp.current_user())["id"]
-        new_playlist = retry_on_timeout(lambda: sp.user_playlist_create(
-            user_id,
-            playlist_name,
-            public=False,
-            description="Daily song picks - auto-managed by song_of_the_day.py"
-        ))
+        # Spotify replaced POST /users/{id}/playlists with POST /me/playlists in
+        # February 2026. Older spotipy releases have no method for the new
+        # endpoint, so post to it directly.
+        new_playlist = retry_on_timeout(lambda: sp._post("me/playlists", payload={
+            "name": playlist_name,
+            "public": False,
+            "description": "Daily song picks - auto-managed by song_of_the_day.py",
+        }))
         playlist = new_playlist
         print(f"✅ Created playlist: {playlist_name}")
     
@@ -1170,6 +1204,25 @@ def get_playlist_id(sp, config: Dict[str, Any], create_if_missing: bool = True) 
     save_config(config)
     
     return playlist["id"]
+
+
+def roll_over_playlist_year(sp, config: Dict[str, Any]) -> None:
+    """
+    Switch to the new year's playlist if one is due, updating config in place.
+    
+    Config is only changed once the new playlist has been found or created, so a
+    failed attempt is retried on the next run.
+    """
+    new_config = get_rolled_over_config(config)
+    if new_config is None:
+        return
+    
+    print(f"📅 New year: switching from '{config['playlist_name']}' "
+          f"to '{new_config['playlist_name']}'")
+    # Match the name exactly: a partial match could pick up another profile's
+    # new playlist (e.g. "Songs of the Day 2027 - Auto").
+    get_playlist_id(sp, new_config, exact=True)
+    config.update(new_config)
 
 
 def fetch_playlist_tracks(sp, playlist_id: str) -> List[Dict[str, Any]]:
@@ -1773,6 +1826,16 @@ def finalize_day(
     
     Returns exit code: 0 for success, 1 for error.
     """
+    if dry_run:
+        new_config = get_rolled_over_config(config)
+        if new_config is not None:
+            print(f"(DRY RUN) Would switch from '{config['playlist_name']}' to "
+                  f"'{new_config['playlist_name']}' and add songs until it has "
+                  f"{get_target_song_count(new_config)}")
+            return 0
+    else:
+        roll_over_playlist_year(sp, config)
+    
     tz = pytz.timezone(config["timezone"])
     now = datetime.now(tz)
     effective_date = get_effective_date(config)
@@ -1983,6 +2046,8 @@ def finalize_day(
 
 def show_status(sp, config: Dict[str, Any]) -> None:
     """Show current status: today's listening, playlist state, etc."""
+    roll_over_playlist_year(sp, config)
+    
     tz = pytz.timezone(config["timezone"])
     today = get_today(tz)
     now = datetime.now(tz)
