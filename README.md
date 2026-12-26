@@ -15,7 +15,7 @@ Maintains a "Song of the Day" playlist by adding one song per day based on your 
 - Multiple profiles for different playlists/users/rules
 - Auto-creates playlists if they don't exist
 - Tracks whether songs were user-added or auto-picked
-- Optional email notifications (failures + nightly report after finalize + weekly summary)
+- Optional email notifications (failures + nightly report after finalize)
 - Nightly report warns if a manual add repeats a track inside the cooldown window
 - `--print-email` prints the nightly report to stdout without requiring SMTP (independent of sending)
 
@@ -80,7 +80,7 @@ This opens a browser for Spotify login. After authenticating, your token is cach
 | `--finalize` | Add a song if none added today (run nightly via cron) |
 | `--dry-run` | Test finalize without actually adding to playlist |
 | `--print-email` | With `--finalize` or `--dry-run`: print nightly report to stdout (separate from `email_enabled`) |
-| `--weekly-summary` | Generate/email summary of the week's songs |
+| `--process-replacements` | Carry out "Add this song instead" clicks from the nightly email (run every minute via cron; see [replace_service](replace_service/README.md)) |
 | `--profile NAME` | Use a specific profile (see Profiles section) |
 | `-q, --quiet` | Suppress non-essential output |
 
@@ -96,9 +96,6 @@ python song_of_the_day.py --dry-run
 # Print the nightly report to the terminal (still sends mail if email_enabled)
 python song_of_the_day.py --dry-run --print-email
 python song_of_the_day.py --finalize --print-email
-
-# Generate weekly summary (prints to console, emails if configured)
-python song_of_the_day.py --weekly-summary
 ```
 
 ---
@@ -182,6 +179,7 @@ Configuration is stored at `~/.spotify-tools/config.json`. Created automatically
 | `cooldown_entries` | Songs can't repeat until this many others added (0 = no cooldown) |
 | `min_duration_ms` | Minimum track length (filters intros/skits) |
 | `selection_mode` | `"weighted_random"` (prefers songs played more often), `"strongly_weighted_random"` (default, strongly prefers frequently played songs), or `"most_played"` (always choose most-played track) |
+| `replace_links` | If `true` (default), the nightly email has "Add this song instead" icons once the [web endpoint](replace_service/README.md) is set up |
 | `email_enabled` | Set `true` to enable email notifications |
 | `email_to` | Recipient email address |
 | `smtp_*` | SMTP server settings (see Email Setup below) |
@@ -227,7 +225,6 @@ CRON_TZ=America/New_York
 # === Default profile ===
 * * * * * /usr/bin/python3 /path/to/song_of_the_day.py --poll -q >> ~/logs/poll.log 2>&1
 55 23 * * * /usr/bin/python3 /path/to/song_of_the_day.py --finalize >> ~/logs/finalize.log 2>&1
-0 9 * * 0 /usr/bin/python3 /path/to/song_of_the_day.py --weekly-summary >> ~/logs/summary.log 2>&1
 
 # === Additional profiles ===
 * * * * * /usr/bin/python3 /path/to/song_of_the_day.py --profile dave-auto --poll -q >> ~/logs/dave-auto.log 2>&1
@@ -274,7 +271,7 @@ Polling/finalize resume automatically once the fresh `.cache` is in place.
 
 Email notifications are sent for:
 - **Failures**: Any unhandled error during script execution
-- **Weekly Summary**: Recap of songs added (user vs auto-picked)
+- **Nightly report**: See [Nightly Email](#nightly-email)
 
 ### Gmail Setup
 
@@ -331,7 +328,7 @@ This means:
 
 ### Day Boundary
 
-By default, a new "day" starts at 4am (`day_boundary_hour`). This handles night owls who stay up past midnight. If you run finalize at 2am on Jan 4, it still targets Jan 3's count.
+By default, a new "day" starts at 4am (`day_boundary_hour`). This handles night owls who stay up past midnight. If you run finalize at 2am on Jan 4, it still targets Jan 3's count, and picks from what you listened to between 4am on Jan 3 and then.
 
 ### Selection Algorithm
 
@@ -355,10 +352,14 @@ When songs need to be added:
 
 After each `--finalize` or `--dry-run`, an email is sent when `email_enabled` is true and SMTP is configured. The message includes:
 
-- Subject line reflecting the latest addition (auto or user) or an error state
-- The last five playlist tracks with 🤖 (ever auto-added per log) vs 👤 icons
-- **Cooldown warning:** if any of those last five slots repeats a track still inside the configured `cooldown_entries` window (common when a song is added manually too soon), a plain-text and HTML note explains which track repeated and how many other songs separated the two copies
-- Candidates considered from listening data, other listened tracks, and error details when something went wrong
+1. The last four songs on the playlist before tonight's, marked 🤖 (chosen automatically), 👤 (added by you) or 🔁 (replaced from an email)
+2. The song added tonight, if one was needed
+3. The top five candidates, with each one's chance of being chosen. When songs liked today take priority, the rest of today's listening is shown as "backup"
+4. Every song you listened to that day, in order of first play
+
+Problems come first: a playlist that is behind, a song repeated within `cooldown_entries`, or a replacement that couldn't be made.
+
+If the [web endpoint](replace_service/README.md) is set up, each song except tonight's has an "Add this song instead" icon. It opens a confirmation page, and confirming swaps that song in for tonight's within a minute or two. The next email says what was replaced and highlights the new song. On days when nothing was added automatically there is nothing to replace, so there are no icons.
 
 Use **`--print-email`** with `--finalize` or `--dry-run` to print the same subject, plain text, and HTML to stdout. That works even when email is disabled, and does not replace sending: if `email_enabled` is true, both print and SMTP delivery run.
 
@@ -377,7 +378,7 @@ All state is stored in `~/.spotify-tools/` (or `~/.spotify-tools/PROFILE/` for n
 | `.cache` | OAuth token (auto-refreshes) |
 | `config.json` | Configuration settings |
 | `playlist-snapshot.json` | Last known playlist state |
-| `additions.json` | Log of all additions (user vs auto) |
+| `additions.json` | Log of all additions (user, auto, or replaced from an email) |
 | `daily/YYYY-MM-DD.json` | Listening history per day |
 
 ---

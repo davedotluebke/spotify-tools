@@ -15,6 +15,7 @@ Usage:
     song_of_the_day.py --finalize          # Nightly: ensure correct song count
     song_of_the_day.py --status            # Show playlist status and targets
     song_of_the_day.py --dry-run           # Test finalize without adding
+    song_of_the_day.py --process-replacements  # Carry out clicks from the nightly email
 
 Polling:
     The --poll mode captures listening from two sources:
@@ -33,6 +34,8 @@ Configuration:
 from __future__ import annotations
 
 import argparse
+import contextlib
+import fcntl
 import json
 import random
 import smtplib
@@ -40,6 +43,7 @@ import ssl
 import sys
 import traceback
 from datetime import datetime, date, timedelta
+from email.mime.image import MIMEImage
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 from pathlib import Path
@@ -53,7 +57,10 @@ import requests
 from spotipy.exceptions import SpotifyException
 from spotipy.oauth2 import SpotifyOauthError
 
+from nightly_email import ADD_ICON_CID, build_nightly_email
+from replace_links import make_token
 from spotify_auth import (
+    DEFAULT_BASE_DIR,
     get_spotify_client,
     get_state_dir,
     get_cache_path,
@@ -121,7 +128,7 @@ def retry_on_timeout(func, retries: int = 3, delay: float = 2.0):
     Retry a function on transient network errors (timeouts, connection errors,
     Spotify OAuth 503/unavailable during token refresh, server 5xx).
     
-    Logs each retry attempt to retry-log.json for weekly summary reporting.
+    Logs each retry attempt to retry-log.json, which helps date an incident.
     
     Returns the function result, or raises the last exception if all retries fail.
     """
@@ -161,6 +168,9 @@ DEFAULT_CONFIG = {
     # Day boundary: hour at which new day starts (for night owls who stay up past midnight)
     # E.g., 4 means the script considers it "yesterday" until 4am
     "day_boundary_hour": 4,
+    # "Add this song instead" icons in the nightly email. They only appear once the
+    # web endpoint is set up (see replace_service/).
+    "replace_links": True,
     # Year start date: first day of the playlist year (inferred from playlist name if not set)
     # Format: "YYYY-MM-DD" e.g. "2026-01-01"
     "year_start_date": None,
@@ -246,16 +256,19 @@ def get_effective_date(config: Dict[str, Any]) -> date:
     still "yesterday" for targeting purposes. This handles night owls
     who stay up past midnight.
     """
-    tz = pytz.timezone(config["timezone"])
-    now = datetime.now(tz)
+    return effective_date_of(datetime.now(pytz.UTC), config)
+
+
+def effective_date_of(moment: datetime, config: Dict[str, Any]) -> date:
+    """
+    Get the day a timezone-aware moment belongs to, respecting day_boundary_hour.
     
-    day_boundary_hour = config.get("day_boundary_hour", 4)
-    
-    # If before boundary hour, treat as previous day
-    if now.hour < day_boundary_hour:
-        return now.date() - timedelta(days=1)
-    else:
-        return now.date()
+    With the default 4am boundary, 3:59am on Jan 2 still belongs to Jan 1.
+    """
+    local = moment.astimezone(pytz.timezone(config["timezone"]))
+    if local.hour < config.get("day_boundary_hour", 4):
+        return local.date() - timedelta(days=1)
+    return local.date()
 
 
 def get_target_song_count(config: Dict[str, Any]) -> int:
@@ -287,12 +300,14 @@ def send_email(
     body: str,
     html_body: Optional[str] = None,
     from_name: Optional[str] = None,
+    inline_images: Optional[Dict[str, bytes]] = None,
 ) -> bool:
     """
     Send an email notification.
     
     Args:
         from_name: Display name for the sender (e.g., "Song of the Day")
+        inline_images: PNG data by content ID, for <img src="cid:..."> in html_body
     
     Returns True on success, False on failure (logs error but doesn't raise).
     """
@@ -324,7 +339,17 @@ def send_email(
         
         # HTML version (optional)
         if html_body:
-            msg.attach(MIMEText(html_body, "html"))
+            html_part = MIMEText(html_body, "html")
+            if inline_images:
+                related = MIMEMultipart("related")
+                related.attach(html_part)
+                for cid, data in inline_images.items():
+                    image = MIMEImage(data, "png")
+                    image.add_header("Content-ID", f"<{cid}>")
+                    image.add_header("Content-Disposition", "inline", filename=f"{cid}.png")
+                    related.attach(image)
+                html_part = related
+            msg.attach(html_part)
         
         # Connect and send
         context = ssl.create_default_context()
@@ -552,316 +577,94 @@ def do_reauth(config: Dict[str, Any], verbose: bool = True) -> int:
     return 0
 
 
+RECENT_SONGS_SHOWN = 4
+
+
 def send_nightly_email(
     config: Dict[str, Any],
     effective_date: date,
-    playlist_count_before: int,
     target_count: int,
     songs_added: List[Dict[str, Any]],
     playlist_count_after: int,
-    recent_tracks: List[Dict[str, Any]],
+    playlist_tracks: List[Dict[str, Any]],
+    candidates: List[Dict[str, Any]],
     dry_run: bool = False,
     print_email: bool = False,
-    error_message: Optional[str] = None,
-    profile_name: Optional[str] = None,
-    liked_today_candidates: Optional[List[Dict[str, Any]]] = None,
-    listened_candidates: Optional[List[Dict[str, Any]]] = None,
-    play_counts: Optional[Dict[str, int]] = None,
-    all_listened_songs: Optional[List[Dict[str, Any]]] = None,
 ) -> None:
     """
-    Send a nightly summary email after finalize runs.
+    Send the nightly email after finalize runs.
     
-    Subject format: "SotD [<profile>]: Added <song> by <artist>"
-    Body shows last 5 songs with 🤖/👤 icons, cooldown warnings if a recent slot
-    repeats within the configured cooldown window, candidates considered, and all listened songs.
+    It shows the last four songs before tonight's, the song added tonight, the top
+    candidates, and everything listened to that day. See nightly_email.py for the layout.
     
     Args:
-        recent_tracks: Last N tracks from the playlist (most recent last)
-        error_message: If set, indicates an error occurred
-        profile_name: Profile name (omit from subject if "default")
-        liked_today_candidates: Songs liked today that were eligible candidates
-        listened_candidates: Songs from listening history that were eligible candidates
-        play_counts: Dict of track_id -> play count
-        all_listened_songs: All songs listened to that day
+        songs_added: Songs added by this run
+        playlist_tracks: The playlist after this run (most recent last)
+        candidates: Ranked candidates from select_song_with_candidates()
         print_email: If True, print subject + plain/HTML bodies to stdout (still sends if email_enabled)
     """
-    playlist_name = config.get('playlist_name', 'Song of the Day')
-    year_start = get_year_start_date(config)
-    day_number = (effective_date - year_start).days + 1
+    tz = pytz.timezone(config["timezone"])
+    day_number = (effective_date - get_year_start_date(config)).days + 1
+    additions = load_additions_log()
+    unreported = [a for a in additions if a.get("replacement_unreported")]
+    failed = [a["failed_replacement"] for a in additions if a.get("failed_replacement")]
     
-    # Format profile prefix for subject
-    if profile_name and profile_name != "default":
-        profile_prefix = f"SotD [{profile_name}]:"
-    else:
-        profile_prefix = "SotD:"
+    sources = {}
+    for a in additions:
+        if a.get("source") in ("auto", "replaced"):
+            sources[a["track_id"]] = a["source"]
+    highlighted = {a["track_id"] for a in unreported}
     
-    # Determine the most recent song and whether it was auto-added
-    is_error = error_message or (playlist_count_after < target_count and not songs_added)
-    
-    if is_error:
-        # Error case
-        subject = f"🚨 {profile_prefix} Error on Day {day_number}"
-    elif songs_added:
-        # Script added song(s) - show the last one added
-        last_added = songs_added[-1]
-        subject = f"🎵 {profile_prefix} Added {last_added['track_name']} by {last_added['artist']}"
-    elif recent_tracks:
-        # User added song(s) - show the most recent track in playlist
-        last_track = recent_tracks[-1]
-        subject = f"🎵 {profile_prefix} Added {last_track['track_name']} by {last_track['artist']}"
-    else:
-        subject = f"🎵 {profile_prefix} Day {day_number}"
-    
-    # Initialize defaults
-    if play_counts is None:
-        play_counts = {}
-    if liked_today_candidates is None:
-        liked_today_candidates = []
-    if listened_candidates is None:
-        listened_candidates = []
-    
-    # Load additions log to determine auto vs user-added for recent songs
-    additions_log = load_additions_log()
-    auto_added_ids = {a["track_id"] for a in additions_log if a.get("source") == "auto"}
-    
-    # Build plain text body
-    lines = [
-        f"Song of the Day - Nightly Report",
-        f"",
-        f"Date: {effective_date.strftime('%A, %B %d, %Y')} (Day {day_number})",
-        f"Playlist: {playlist_name}",
-        f"",
+    earlier = playlist_tracks[:len(playlist_tracks) - len(songs_added)]
+    recent = [
+        dict(t, source=sources.get(t["track_id"], "user"),
+             highlight=t["track_id"] in highlighted)
+        for t in earlier[-RECENT_SONGS_SHOWN:]
     ]
     
-    if dry_run:
-        lines.append("🔍 DRY RUN — No changes made")
-        lines.append("")
+    # The icons replace the last song added tonight
+    chosen_id = songs_added[-1]["track_id"] if songs_added else None
     
-    # Show last 5 songs with icons
-    if recent_tracks:
-        lines.append(f"{'─' * 50}")
-        lines.append("Recent songs:")
-        
-        # Get last 5 tracks
-        display_tracks = recent_tracks[-5:]
-        
-        for track in display_tracks:
-            if track["track_id"] in auto_added_ids:
-                icon = "🤖"  # Auto-added
-            else:
-                icon = "👤"  # User-added
-            lines.append(f"  {icon} {track['track_name']} — {track['artist']}")
-        
-        cooldown_n = config.get("cooldown_entries", 90)
-        cd_violations = find_cooldown_violations_in_tail(
-            recent_tracks, cooldown_n, tail=5
-        )
-        if cd_violations:
-            lines.append("")
-            for v in cd_violations:
-                between = v["entries_between"]
-                lines.append(
-                    f"⚠️ Cooldown ({cooldown_n} entries): “{v['track_name']}” by {v['artist']} "
-                    f"appears again with only {between} other song{'s' if between != 1 else ''} "
-                    f"between this copy and its previous playlist slot. "
-                    f"Auto-adds skip tracks that are still in the last {cooldown_n} entries."
-                )
-        
-        lines.append(f"{'─' * 50}")
+    listened: Dict[str, Dict[str, Any]] = {}
+    for play in get_day_plays(effective_date, config):
+        track = listened.get(play["track_id"])
+        if track:
+            track["plays"] += 1
+            continue
+        started = parse_played_at(play["played_at"]).astimezone(tz)
+        listened[play["track_id"]] = dict(
+            play, plays=1, chosen=play["track_id"] == chosen_id,
+            time_text=started.strftime("%I:%M %p").lstrip("0"))
     
-    # Show candidates considered - separated by category
-    total_candidates = len(liked_today_candidates) + len(listened_candidates)
-    if total_candidates > 0 or all_listened_songs:
-        lines.append("")
-        lines.append(f"{'─' * 50}")
-        lines.append(f"Candidates considered ({total_candidates}):")
-        
-        # Show liked today first
-        if liked_today_candidates:
-            lines.append(f"\n  ❤️ Liked today ({len(liked_today_candidates)}):")
-            # Sort by play count descending
-            sorted_liked = sorted(liked_today_candidates, 
-                                  key=lambda x: play_counts.get(x["track_id"], 0), reverse=True)
-            for track in sorted_liked:
-                count = play_counts.get(track["track_id"], 0)
-                lines.append(f"    • {track['track_name']} — {track['artist']} ({count})")
-        
-        # Show listened candidates (songs listened but not liked today)
-        lines.append(f"\n  🎧 Other listened today ({len(listened_candidates)}):")
-        if listened_candidates:
-            # Sort by play count descending
-            sorted_listened = sorted(listened_candidates, 
-                                     key=lambda x: play_counts.get(x["track_id"], 0), reverse=True)
-            for track in sorted_listened[:20]:  # Limit to top 20
-                count = play_counts.get(track["track_id"], 0)
-                lines.append(f"    • {track['track_name']} — {track['artist']} ({count})")
-            if len(sorted_listened) > 20:
-                lines.append(f"    ... and {len(sorted_listened) - 20} more")
-        else:
-            # Explain why there are no listened candidates
-            if all_listened_songs:
-                lines.append(f"    (none — all filtered by cooldown)")
-            else:
-                lines.append(f"    (none)")
-        
-        lines.append(f"{'─' * 50}")
+    error = None
+    if playlist_count_after < target_count:
+        error = (f"The playlist has {playlist_count_after} songs but should have "
+                 f"{target_count} by Day {day_number}")
     
-    # Show all listened songs (excluding candidates to avoid duplication)
-    if all_listened_songs:
-        candidate_ids = {c["track_id"] for c in liked_today_candidates}
-        candidate_ids.update(c["track_id"] for c in listened_candidates)
-        other_songs = [s for s in all_listened_songs if s["track_id"] not in candidate_ids]
-        
-        if other_songs:
-            lines.append("")
-            lines.append(f"{'─' * 50}")
-            lines.append(f"Other songs listened to today ({len(other_songs)}):")
-            # Sort by play count descending
-            sorted_songs = sorted(other_songs, key=lambda x: play_counts.get(x["track_id"], 0), reverse=True)
-            for track in sorted_songs[:15]:  # Limit to top 15
-                count = play_counts.get(track["track_id"], 0)
-                lines.append(f"  • {track['track_name']} — {track['artist']} — {count} play{'s' if count != 1 else ''}")
-            if len(sorted_songs) > 15:
-                lines.append(f"  ... and {len(sorted_songs) - 15} more")
-            lines.append(f"{'─' * 50}")
+    cooldown = config.get("cooldown_entries", 90)
+    report = {
+        "profile_name": get_profile(),
+        "playlist_name": config.get("playlist_name", "Song of the Day"),
+        "date_text": effective_date.strftime("%A, %B %d, %Y"),
+        "day_number": day_number,
+        "dry_run": dry_run,
+        "recent": recent,
+        "added": songs_added,
+        "candidates": [dict(c, chosen=c["track_id"] == chosen_id) for c in candidates],
+        "listened": list(listened.values()),
+        "replacements": unreported,
+        "failed_replacements": failed,
+        "cooldown": cooldown,
+        "cooldown_violations": find_cooldown_violations_in_tail(
+            playlist_tracks, cooldown, tail=RECENT_SONGS_SHOWN + len(songs_added)),
+        "error": error,
+    }
     
-    # Only show error info if something went wrong
-    if is_error:
-        lines.append("")
-        if error_message:
-            lines.append(f"❌ Error: {error_message}")
-        else:
-            diff = target_count - playlist_count_after
-            lines.append(f"⚠️ Playlist is {diff} song(s) behind schedule (Day {day_number} = {target_count} songs)")
-            lines.append(f"   Current count: {playlist_count_after}")
-    
-    body = "\n".join(lines)
-    
-    # Build HTML body
-    html_lines = [
-        "<html><body style='font-family: -apple-system, BlinkMacSystemFont, sans-serif; max-width: 600px;'>",
-        f"<h2>🎵 Song of the Day - Nightly Report</h2>",
-        f"<p><strong>Date:</strong> {effective_date.strftime('%A, %B %d, %Y')} (Day {day_number})</p>",
-        f"<p><strong>Playlist:</strong> {playlist_name}</p>",
-    ]
-    
-    if dry_run:
-        html_lines.append("<p><em>🔍 DRY RUN — No changes made</em></p>")
-    
-    # Show last 5 songs
-    if recent_tracks:
-        html_lines.append("<hr>")
-        html_lines.append("<p><strong>Recent songs:</strong></p>")
-        html_lines.append("<table style='border-collapse: collapse;'>")
-        
-        display_tracks = recent_tracks[-5:]
-        
-        for track in display_tracks:
-            if track["track_id"] in auto_added_ids:
-                icon = "🤖"
-            else:
-                icon = "👤"
-            html_lines.append(
-                f"<tr><td style='padding: 4px;'>{icon}</td>"
-                f"<td style='padding: 4px;'><strong>{track['track_name']}</strong> — {track['artist']}</td></tr>"
-            )
-        
-        html_lines.append("</table>")
-        cooldown_n = config.get("cooldown_entries", 90)
-        cd_violations = find_cooldown_violations_in_tail(
-            recent_tracks, cooldown_n, tail=5
-        )
-        if cd_violations:
-            for v in cd_violations:
-                between = v["entries_between"]
-                plural = "s" if between != 1 else ""
-                html_lines.append(
-                    f"<p style='color:#b45309; margin: 8px 0 0 0;'>"
-                    f"⚠️ <strong>Cooldown ({cooldown_n} entries):</strong> "
-                    f"“{v['track_name']}” by {v['artist']} appears again with only {between} "
-                    f"other song{plural} between this copy and its previous playlist slot. "
-                    f"Auto-adds skip tracks that are still in the last {cooldown_n} entries."
-                    f"</p>"
-                )
-        html_lines.append("<hr>")
-    
-    # Show candidates in HTML - two-column table format
-    if total_candidates > 0 or all_listened_songs:
-        html_lines.append(f"<p><strong>Candidates considered ({total_candidates}):</strong></p>")
-        html_lines.append("<table style='border-collapse: collapse; width: 100%;'>")
-        
-        # Create two columns: liked today | listened today
-        html_lines.append("<tr style='vertical-align: top;'>")
-        
-        # Left column: Liked today
-        html_lines.append("<td style='padding: 8px; width: 50%; border-right: 1px solid #ddd;'>")
-        html_lines.append(f"<strong>❤️ Liked today ({len(liked_today_candidates)})</strong><br>")
-        if liked_today_candidates:
-            sorted_liked = sorted(liked_today_candidates, 
-                                  key=lambda x: play_counts.get(x["track_id"], 0), reverse=True)
-            for track in sorted_liked:
-                count = play_counts.get(track["track_id"], 0)
-                html_lines.append(f"• {track['track_name']} — {track['artist']} <span style='color:#666;'>({count})</span><br>")
-        else:
-            html_lines.append("<span style='color:#999;'>(none)</span>")
-        html_lines.append("</td>")
-        
-        # Right column: Other listened today (songs listened but not liked today)
-        html_lines.append("<td style='padding: 8px; width: 50%;'>")
-        html_lines.append(f"<strong>🎧 Other listened today ({len(listened_candidates)})</strong><br>")
-        if listened_candidates:
-            sorted_listened = sorted(listened_candidates, 
-                                     key=lambda x: play_counts.get(x["track_id"], 0), reverse=True)
-            for track in sorted_listened[:20]:
-                count = play_counts.get(track["track_id"], 0)
-                html_lines.append(f"• {track['track_name']} — {track['artist']} <span style='color:#666;'>({count})</span><br>")
-            if len(sorted_listened) > 20:
-                html_lines.append(f"<span style='color:#666;'>... and {len(sorted_listened) - 20} more</span>")
-        else:
-            # Explain why there are no listened candidates
-            if all_listened_songs:
-                html_lines.append("<span style='color:#999;'>(none — all filtered by cooldown)</span>")
-            else:
-                html_lines.append("<span style='color:#999;'>(none)</span>")
-        html_lines.append("</td>")
-        
-        html_lines.append("</tr></table>")
-        html_lines.append("<hr>")
-    
-    # Show other listened songs in HTML
-    if all_listened_songs:
-        candidate_ids = {c["track_id"] for c in liked_today_candidates}
-        candidate_ids.update(c["track_id"] for c in listened_candidates)
-        other_songs = [s for s in all_listened_songs if s["track_id"] not in candidate_ids]
-        
-        if other_songs:
-            html_lines.append(f"<p><strong>Other songs listened to today ({len(other_songs)}):</strong></p>")
-            html_lines.append("<table style='border-collapse: collapse;'>")
-            sorted_songs = sorted(other_songs, key=lambda x: play_counts.get(x["track_id"], 0), reverse=True)
-            for track in sorted_songs[:15]:
-                count = play_counts.get(track["track_id"], 0)
-                html_lines.append(
-                    f"<tr><td style='padding: 2px;'>•</td>"
-                    f"<td style='padding: 2px;'>{track['track_name']} — {track['artist']} "
-                    f"<span style='color: #666;'>({count})</span></td></tr>"
-                )
-            if len(sorted_songs) > 15:
-                html_lines.append(f"<tr><td></td><td style='padding: 2px; color: #666;'>... and {len(sorted_songs) - 15} more</td></tr>")
-            html_lines.append("</table>")
-            html_lines.append("<hr>")
-    
-    # Error info if needed
-    if is_error:
-        if error_message:
-            html_lines.append(f"<p style='color: red;'>❌ Error: {error_message}</p>")
-        else:
-            diff = target_count - playlist_count_after
-            html_lines.append(f"<p style='color: orange;'>⚠️ Playlist is {diff} song(s) behind schedule</p>")
-            html_lines.append(f"<p>Target for Day {day_number}: {target_count} songs<br>Current count: {playlist_count_after}</p>")
-    
-    html_lines.append("</body></html>")
-    html_body = "\n".join(html_lines)
+    link_for = lambda track: None
+    if songs_added and not dry_run and config.get("replace_links", True):
+        link_for = make_link_builder(
+            effective_date, {t["track_id"] for t in playlist_tracks})
+    subject, body, html_body = build_nightly_email(report, link_for)
     
     if print_email:
         print("\n" + "=" * 60, file=sys.stdout)
@@ -874,7 +677,14 @@ def send_nightly_email(
         print(html_body, file=sys.stdout)
         print("=" * 60 + "\n", file=sys.stdout)
     
-    send_email(config, subject, body, html_body, from_name="Song of the Day")
+    icon = (Path(__file__).parent / "assets" / "add-song.png").read_bytes()
+    sent = send_email(config, subject, body, html_body, from_name="Song of the Day",
+                      inline_images={ADD_ICON_CID: icon})
+    if sent and not dry_run and (unreported or failed):
+        for a in additions:
+            a.pop("replacement_unreported", None)
+            a.pop("failed_replacement", None)
+        save_additions_log(additions)
 
 
 # =============================================================================
@@ -939,50 +749,13 @@ def record_retry(error: Exception, attempt: int, max_retries: int) -> None:
     save_retry_log(log)
 
 
-def get_retry_stats_for_period(start_date: date, end_date: date) -> Dict[str, Any]:
-    """
-    Get retry statistics for a date range.
-    
-    Returns dict with: total_retries, days_with_retries, by_error_type, by_date
-    """
-    log = load_retry_log()
-    
-    start_str = start_date.isoformat()
-    end_str = end_date.isoformat()
-    
-    filtered = []
-    for entry in log:
-        ts = entry.get("timestamp", "")[:10]  # Extract YYYY-MM-DD
-        if start_str <= ts <= end_str:
-            filtered.append(entry)
-    
-    if not filtered:
-        return {"total_retries": 0}
-    
-    # Count by error type
-    by_type: Dict[str, int] = {}
-    by_date: Dict[str, int] = {}
-    for entry in filtered:
-        err_type = entry.get("error_type", "Unknown")
-        by_type[err_type] = by_type.get(err_type, 0) + 1
-        
-        day = entry.get("timestamp", "")[:10]
-        by_date[day] = by_date.get(day, 0) + 1
-    
-    return {
-        "total_retries": len(filtered),
-        "days_with_retries": len(by_date),
-        "by_error_type": by_type,
-        "by_date": by_date,
-    }
-
-
 def record_addition(
     track_id: str,
     track_name: str,
     artist: str,
-    source: str,  # "user" or "auto"
-    date_added: date
+    source: str,  # "user" or "auto" ("replaced" once swapped from the email)
+    date_added: date,
+    playlist_id: Optional[str] = None,
 ) -> None:
     """Record a song addition to the log."""
     log = load_additions_log()
@@ -1002,18 +775,10 @@ def record_addition(
         "artist": artist,
         "source": source,
         "recorded_at": datetime.now(pytz.UTC).isoformat(),
+        "playlist_id": playlist_id,
     })
     
     save_additions_log(log)
-
-
-def get_additions_for_period(start_date: date, end_date: date) -> List[Dict[str, Any]]:
-    """Get all additions within a date range (inclusive)."""
-    log = load_additions_log()
-    return [
-        e for e in log
-        if start_date <= date.fromisoformat(e["date"]) <= end_date
-    ]
 
 
 # =============================================================================
@@ -1054,6 +819,48 @@ def save_daily_log(day: date, log: Dict[str, Any]) -> None:
     log_path = get_daily_log_path(day)
     with open(log_path, "w", encoding="utf-8") as f:
         json.dump(log, f, indent=2)
+
+
+def merge_duplicate_plays(plays: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """
+    Collapse the two records that polling makes of one listen.
+    
+    A song is logged from current_playback when it starts and usually again from
+    recently_played when it ends. Drops the second record, so play counts and times
+    describe actual listens. `plays` must be in chronological order.
+    """
+    merged: List[Dict[str, Any]] = []
+    open_starts: Dict[str, Tuple[datetime, int]] = {}  # track_id -> (start, index in merged)
+    for play in plays:
+        track_id = play["track_id"]
+        played_at = parse_played_at(play["played_at"])
+        if play.get("source") == "current_playback":
+            open_starts[track_id] = (played_at, len(merged))
+        elif track_id in open_starts:
+            started, start_position = open_starts.pop(track_id)
+            longest = timedelta(milliseconds=play.get("duration_ms", 0), minutes=5)
+            # A paused song can end much later, but then nothing else played meanwhile
+            if played_at - started <= longest or start_position == len(merged) - 1:
+                continue
+        merged.append(play)
+    return merged
+
+
+def get_day_plays(day: date, config: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """
+    Get the plays that belong to a day in chronological order, one per listen.
+    
+    Log files are split at midnight but a day ends at day_boundary_hour, so this
+    reads the following date's file too.
+    """
+    plays = [
+        play
+        for log_date in (day, day + timedelta(days=1))
+        for play in load_daily_log(log_date).get("plays", [])
+        if effective_date_of(parse_played_at(play["played_at"]), config) == day
+    ]
+    plays.sort(key=lambda play: parse_played_at(play["played_at"]))
+    return merge_duplicate_plays(plays)
 
 
 # =============================================================================
@@ -1605,6 +1412,7 @@ def is_eligible(
 
 def get_candidates_from_days(
     days: List[date], 
+    config: Dict[str, Any],
     cooldown_ids: set, 
     min_duration_ms: int,
     verbose: bool = True
@@ -1620,9 +1428,7 @@ def get_candidates_from_days(
     total_play_counts: Dict[str, int] = {}
     
     for day in days:
-        log = load_daily_log(day)
-        
-        for play in log.get("plays", []):
+        for play in get_day_plays(day, config):
             track_id = play["track_id"]
             
             # Accumulate play counts
@@ -1651,57 +1457,43 @@ def get_candidates_from_days(
     return candidates, eligible_counts
 
 
-def select_song_from_candidates(
+def rank_candidates(
     candidates: List[Dict[str, Any]], 
     play_counts: Dict[str, int],
     selection_mode: str = "weighted_random",
     top_n: int = 5
-) -> Optional[Dict[str, Any]]:
+) -> List[Dict[str, Any]]:
     """
-    Select a song from candidates based on selection mode.
+    Return the top candidates, best first, each with "plays" and "probability".
     
-    Modes:
-        - "weighted_random": Top N by play count, weighted random selection
-        - "strongly_weighted_random": Like weighted_random but squares play counts,
+    Candidates are ranked by play count, then by most recent play. How likely each
+    is to be selected depends on the mode:
+        - "weighted_random": in proportion to its play count
+        - "strongly_weighted_random": in proportion to the square of its play count,
           heavily favoring songs with more plays
-        - "most_played": Always pick the single most-played track
-    
-    1. Rank by play count (descending), then by most recent play
-    2. For weighted modes: take top N, select randomly weighted by play count
-    3. For most_played: just return the top one
+        - "most_played": the top one is always selected
     """
-    if not candidates:
-        return None
+    ranked = sorted(
+        candidates,
+        key=lambda t: (play_counts.get(t["track_id"], 1), t.get("played_at", "")),
+        reverse=True,
+    )[:top_n]
     
-    # Sort by play count descending, then by played_at descending (most recent first)
-    def sort_key(track):
-        count = play_counts.get(track["track_id"], 1)
-        played_at = track.get("played_at", "")
-        return (count, played_at)
-    
-    ranked = sorted(candidates, key=sort_key, reverse=True)
-    
-    # For "most_played" mode, just return the top track
+    weights = [play_counts.get(t["track_id"], 1) for t in ranked]
     if selection_mode == "most_played":
-        return ranked[0]
-    
-    # For weighted random modes
-    # Take top N
-    top_candidates = ranked[:top_n]
-    
-    if len(top_candidates) == 1:
-        return top_candidates[0]
-    
-    # Calculate weights based on mode
-    weights = [play_counts.get(t["track_id"], 1) for t in top_candidates]
-    
-    # For strongly_weighted_random, square the weights to heavily favor more-played songs
-    if selection_mode == "strongly_weighted_random":
+        weights = [1 if i == 0 else 0 for i in range(len(ranked))]
+    elif selection_mode == "strongly_weighted_random":
         weights = [w ** 2 for w in weights]
     
-    selected = random.choices(top_candidates, weights=weights, k=1)[0]
-    
-    return selected
+    return [
+        dict(t, plays=play_counts.get(t["track_id"], 0), probability=w / sum(weights))
+        for t, w in zip(ranked, weights)
+    ]
+
+
+def pick_ranked(ranked: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Select one of the tracks returned by rank_candidates()."""
+    return random.choices(ranked, weights=[t["probability"] for t in ranked], k=1)[0]
 
 
 def fetch_todays_liked_songs(
@@ -1716,7 +1508,6 @@ def fetch_todays_liked_songs(
     Since Liked Songs are sorted newest first, we can stop once we hit
     songs from previous days.
     """
-    tz = pytz.timezone(config["timezone"])
     effective_date = get_effective_date(config)
     
     tracks = []
@@ -1732,8 +1523,7 @@ def fetch_todays_liked_songs(
             # Parse the added_at timestamp
             try:
                 added_dt = datetime.fromisoformat(added_at.replace("Z", "+00:00"))
-                added_local = added_dt.astimezone(tz)
-                added_date = added_local.date()
+                added_date = effective_date_of(added_dt, config)
             except (ValueError, TypeError):
                 continue
             
@@ -1802,39 +1592,13 @@ def fetch_liked_songs_sample(sp, limit: int = 200) -> List[Dict[str, Any]]:
     return tracks
 
 
-def select_song(
-    sp,
-    config: Dict[str, Any],
-    snapshot: Dict[str, Any],
-    verbose: bool = True,
-    extra_exclude_ids: Optional[set] = None,
-) -> Optional[Dict[str, Any]]:
-    """
-    Select a song to add to the playlist.
-    
-    Uses fallback cascade:
-    0. Songs liked today (if prefer_liked_songs is enabled)
-    1. Today's listening history
-    2. Last 2 days
-    3. Last 3 days
-    4. Last week
-    5. Liked Songs (random sample)
-    
-    Args:
-        extra_exclude_ids: Additional track IDs to exclude (e.g., tracks already
-                          added in this run when adding multiple songs)
-    """
-    selected, _, _ = select_song_with_candidates(sp, config, snapshot, verbose, extra_exclude_ids)
-    return selected
-
-
 def select_song_with_candidates(
     sp,
     config: Dict[str, Any],
     snapshot: Dict[str, Any],
     verbose: bool = True,
     extra_exclude_ids: Optional[set] = None,
-) -> Tuple[Optional[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]:
+) -> Tuple[Optional[Dict[str, Any]], List[Dict[str, Any]]]:
     """
     Select a song to add to the playlist, returning both the selection and candidates.
     
@@ -1851,10 +1615,11 @@ def select_song_with_candidates(
                           added in this run when adding multiple songs)
     
     Returns:
-        Tuple of (selected_track, liked_today_candidates, listened_candidates)
+        Tuple of (selected_track, candidates). Candidates are the top five, best
+        first, as returned by rank_candidates(). Songs that would only have been
+        considered if the others weren't there have a probability of None.
     """
-    tz = pytz.timezone(config["timezone"])
-    today = get_today(tz)
+    today = get_effective_date(config)
     
     cooldown = config.get("cooldown_entries", 90)
     min_duration = config.get("min_duration_ms", 50_000)
@@ -1875,16 +1640,13 @@ def select_song_with_candidates(
         print(f"  Selection mode: {selection_mode}")
         print(f"  Prefer liked songs: {prefer_liked}")
     
-    # Track candidates from each source
-    liked_today_candidates: List[Dict[str, Any]] = []
-    listened_candidates: List[Dict[str, Any]] = []
-    
     # === Priority 0: Songs liked today ===
     if prefer_liked:
         if verbose:
             print(f"\n  Trying songs liked today...")
         
         todays_liked = fetch_todays_liked_songs(sp, config, verbose=False)
+        liked_today_candidates: List[Dict[str, Any]] = []
         
         # Filter to eligible tracks
         for track in todays_liked:
@@ -1896,54 +1658,51 @@ def select_song_with_candidates(
             print(f"    Found {len(todays_liked)} liked today, {len(liked_today_candidates)} eligible")
         
         if liked_today_candidates:
-            # Get play counts from today's listening history for weighted selection
-            log = load_daily_log(today)
-            play_counts = log.get("play_counts", {})
+            # Weight by plays today, with the rest of today's listening as backups
+            listened, play_counts = get_candidates_from_days(
+                [today], config, set(), 0, verbose=False)
+            ranked = [dict(t, liked=True) for t in rank_candidates(
+                liked_today_candidates, play_counts, selection_mode)]
+            selected = pick_ranked(ranked)
+            if verbose:
+                count = selected["plays"]
+                plays_str = f"({count} plays)" if count > 0 else "(not played today)"
+                print(f"    Selected: {selected['track_name']} — {selected['artist']} {plays_str}")
             
-            selected = select_song_from_candidates(
-                liked_today_candidates, play_counts, selection_mode=selection_mode
-            )
-            if selected:
-                count = play_counts.get(selected["track_id"], 0)
-                if verbose:
-                    plays_str = f"({count} plays)" if count > 0 else "(not played today)"
-                    print(f"    Selected: {selected['track_name']} — {selected['artist']} {plays_str}")
-                return selected, liked_today_candidates, listened_candidates
+            liked_ids = {t["track_id"] for t in liked_today_candidates}
+            backups = [t for t in listened if t["track_id"] not in liked_ids
+                       and is_eligible(t, cooldown_ids, min_duration)[0]]
+            ranked += [dict(t, probability=None)
+                       for t in rank_candidates(backups, play_counts, selection_mode)]
+            return selected, ranked[:5]
     
     # === Fallback cascade: Listening history ===
-    # Only use today's listening for the candidates we report
-    # (multi-day fallback is just for selection, not for email reporting)
     fallback_levels = [
-        ("today's listening", [today], True),  # True = include in listened_candidates
-        ("last 2 days", [today, today - timedelta(days=1)], False),
-        ("last 3 days", [today - timedelta(days=i) for i in range(3)], False),
-        ("last week", [today - timedelta(days=i) for i in range(7)], False),
+        ("today's listening", 1),
+        ("last 2 days", 2),
+        ("last 3 days", 3),
+        ("last week", 7),
     ]
     
-    for level_name, days, include_in_report in fallback_levels:
+    for level_name, day_count in fallback_levels:
         if verbose:
             print(f"\n  Trying {level_name}...")
         
         candidates, play_counts = get_candidates_from_days(
-            days, cooldown_ids, min_duration, verbose=False
+            [today - timedelta(days=i) for i in range(day_count)],
+            config, cooldown_ids, min_duration, verbose=False
         )
         
         if verbose:
             print(f"    Found {len(candidates)} eligible candidates")
         
-        # Always collect today's listening candidates for reporting
-        if include_in_report:
-            listened_candidates = candidates.copy()
-        
         if candidates:
-            selected = select_song_from_candidates(
-                candidates, play_counts, selection_mode=selection_mode
-            )
-            if selected:
-                count = play_counts.get(selected["track_id"], 1)
-                if verbose:
-                    print(f"    Selected: {selected['track_name']} — {selected['artist']} ({count} plays)")
-                return selected, liked_today_candidates, listened_candidates
+            ranked = rank_candidates(candidates, play_counts, selection_mode)
+            selected = pick_ranked(ranked)
+            if verbose:
+                print(f"    Selected: {selected['track_name']} — {selected['artist']} "
+                      f"({selected['plays']} plays)")
+            return selected, ranked
     
     # === Final fallback: Random from Liked Songs ===
     if verbose:
@@ -1964,12 +1723,13 @@ def select_song_with_candidates(
         selected = random.choice(candidates)
         if verbose:
             print(f"    Selected: {selected['track_name']} — {selected['artist']}")
-        return selected, liked_today_candidates, listened_candidates
+        shown = [selected] + [c for c in candidates if c is not selected][:4]
+        return selected, [dict(c, plays=0, probability=1 / len(candidates)) for c in shown]
     
     if verbose:
         print(f"  ❌ No eligible songs found anywhere!")
     
-    return None, liked_today_candidates, listened_candidates
+    return None, []
 
 
 # =============================================================================
@@ -2015,12 +1775,10 @@ def finalize_day(
     """
     tz = pytz.timezone(config["timezone"])
     now = datetime.now(tz)
-    today = get_today(tz)
     effective_date = get_effective_date(config)
     target_count = get_target_song_count(config)
     year_start = get_year_start_date(config)
     day_number = (effective_date - year_start).days + 1
-    profile_name = get_profile()
     
     if verbose:
         print(f"Finalizing for {effective_date} (Day {day_number}) at {now.strftime('%H:%M')} {config['timezone']}")
@@ -2049,7 +1807,7 @@ def finalize_day(
     existing_additions = load_additions_log()
     existing_today_ids = {
         e["track_id"] for e in existing_additions 
-        if e.get("date") == effective_date.isoformat()
+        if e.get("date") == effective_date.isoformat() or e.get("source") == "replaced"
     }
     
     for track in snapshot.get("tracks", []):
@@ -2057,8 +1815,8 @@ def finalize_day(
         if added_at:
             try:
                 added_dt = datetime.fromisoformat(added_at.replace("Z", "+00:00"))
-                added_local = added_dt.astimezone(tz)
-                if added_local.date() == effective_date and track["track_id"] not in existing_today_ids:
+                if (effective_date_of(added_dt, config) == effective_date
+                        and track["track_id"] not in existing_today_ids):
                     # This track was added today but not recorded - it's a user addition
                     record_addition(
                         track_id=track["track_id"],
@@ -2080,22 +1838,9 @@ def finalize_day(
         print(f"Target count (Day {day_number}): {target_count}")
         print(f"Songs needed: {max(0, songs_needed)}")
     
-    # Load today's listening history for email info
-    daily_log = load_daily_log(today)
-    play_counts = daily_log.get("play_counts", {})
-    
-    # Build list of all unique listened songs for email
-    seen_tracks: Dict[str, Dict[str, Any]] = {}
-    for play in daily_log.get("plays", []):
-        track_id = play["track_id"]
-        if track_id not in seen_tracks:
-            seen_tracks[track_id] = play
-    all_listened_songs = list(seen_tracks.values())
-    
     # Track what we add and candidates considered
     songs_added: List[Dict[str, Any]] = []
-    all_liked_candidates: List[Dict[str, Any]] = []
-    all_listened_candidates: List[Dict[str, Any]] = []
+    candidates: List[Dict[str, Any]] = []
     extra_exclude_ids: set = set()
     
     if songs_needed <= 0:
@@ -2108,13 +1853,7 @@ def finalize_day(
         
         # Even if no songs needed, still collect candidates for email reporting
         # (shows what would have been selected if needed)
-        _, liked_candidates, listened_candidates = select_song_with_candidates(
-            sp, config, snapshot, 
-            verbose=False, 
-            extra_exclude_ids=extra_exclude_ids
-        )
-        all_liked_candidates = liked_candidates
-        all_listened_candidates = listened_candidates
+        _, candidates = select_song_with_candidates(sp, config, snapshot, verbose=False)
     else:
         if verbose:
             print(f"\n🎵 Need to add {songs_needed} song(s)...")
@@ -2128,29 +1867,17 @@ def finalize_day(
             if songs_added and not dry_run:
                 snapshot = take_playlist_snapshot(sp, config)
             
-            selected, liked_candidates, listened_candidates = select_song_with_candidates(
+            selected, considered = select_song_with_candidates(
                 sp, config, snapshot, 
                 verbose=verbose, 
                 extra_exclude_ids=extra_exclude_ids
             )
             
-            # Collect liked candidates (avoid duplicates)
-            existing_liked_ids = {c["track_id"] for c in all_liked_candidates}
-            for c in liked_candidates:
-                if c["track_id"] not in existing_liked_ids:
-                    all_liked_candidates.append(c)
-                    existing_liked_ids.add(c["track_id"])
-            
-            # Collect listened candidates (avoid duplicates)
-            existing_listened_ids = {c["track_id"] for c in all_listened_candidates}
-            for c in listened_candidates:
-                if c["track_id"] not in existing_listened_ids:
-                    all_listened_candidates.append(c)
-                    existing_listened_ids.add(c["track_id"])
-            
             if not selected:
                 print(f"\n⚠️ Could not find eligible song #{i + 1}. Stopping.", file=sys.stderr)
                 break
+            
+            candidates = considered
             
             if verbose:
                 print(f"\n🎵 Selected: {selected['track_name']} — {selected['artist']}")
@@ -2179,26 +1906,27 @@ def finalize_day(
                         artist=selected["artist"],
                         source="auto",
                         date_added=effective_date,
+                        playlist_id=playlist_id,
                     )
                 else:
                     print(f"  ❌ Failed to add track!", file=sys.stderr)
                     break
     
-    # Get final snapshot (always, for email recent tracks)
+    # Get final snapshot (always, for the email)
     if not dry_run:
         final_snapshot = take_playlist_snapshot(sp, config)
         if final_snapshot:
             playlist_count_after = final_snapshot["track_count"]
-            recent_tracks = final_snapshot.get("tracks", [])
+            playlist_tracks = final_snapshot.get("tracks", [])
         else:
             playlist_count_after = playlist_count_before + len(songs_added)
-            recent_tracks = snapshot.get("tracks", [])
+            playlist_tracks = snapshot.get("tracks", [])
     else:
         playlist_count_after = playlist_count_before + len(songs_added)
         # For dry run, simulate the added songs in the track list
-        recent_tracks = list(snapshot.get("tracks", []))
+        playlist_tracks = list(snapshot.get("tracks", []))
         for song in songs_added:
-            recent_tracks.append({
+            playlist_tracks.append({
                 "track_id": song["track_id"],
                 "track_name": song["track_name"],
                 "artist": song["artist"],
@@ -2227,18 +1955,13 @@ def finalize_day(
     send_nightly_email(
         config=config,
         effective_date=effective_date,
-        playlist_count_before=playlist_count_before,
         target_count=target_count,
         songs_added=songs_added,
         playlist_count_after=playlist_count_after,
-        recent_tracks=recent_tracks,
+        playlist_tracks=playlist_tracks,
+        candidates=candidates,
         dry_run=dry_run,
         print_email=print_email,
-        profile_name=profile_name,
-        liked_today_candidates=all_liked_candidates,
-        listened_candidates=all_listened_candidates,
-        play_counts=play_counts,
-        all_listened_songs=all_listened_songs,
     )
     
     # Return success if we're at or above target, or if we added all we could
@@ -2339,186 +2062,185 @@ def show_status(sp, config: Dict[str, Any]) -> None:
 
 
 # =============================================================================
-# Weekly Summary
+# "Add this song instead" Links
 # =============================================================================
+#
+# The icons in the nightly email open a small web endpoint (replace_service/),
+# which checks the signature and puts the request on an SQS queue. A cron job runs
+# --process-replacements every minute to carry requests out. The endpoint's
+# deploy script writes the settings file read here.
 
-def generate_weekly_summary(
-    config: Dict[str, Any], 
-    verbose: bool = True,
-    profile_name: Optional[str] = None,
-) -> Tuple[str, str]:
-    """
-    Generate a weekly summary of songs added.
-    
-    Args:
-        profile_name: Profile name for display (omit from header if "default")
-    
-    Returns (plain_text, html) versions of the summary.
-    """
-    tz = pytz.timezone(config["timezone"])
-    today = get_today(tz)
-    playlist_name = config.get('playlist_name', 'Song of the Day')
-    
-    # Get the last 7 days (including today)
-    start_date = today - timedelta(days=6)
-    end_date = today
-    
-    additions = get_additions_for_period(start_date, end_date)
-    
-    # Group by date
-    by_date: Dict[str, List[Dict[str, Any]]] = {}
-    for add in additions:
-        d = add["date"]
-        if d not in by_date:
-            by_date[d] = []
-        by_date[d].append(add)
-    
-    # Count by source
-    user_count = sum(1 for a in additions if a.get("source") == "user")
-    auto_count = sum(1 for a in additions if a.get("source") == "auto")
-    
-    # Build plain text
-    lines = [
-        f"🎵 Song of the Day — Weekly Summary",
-        f"",
-        f"Playlist: {playlist_name}",
-        f"Week of {start_date.strftime('%b %d')} – {end_date.strftime('%b %d, %Y')}",
-        f"",
-        f"Total songs: {len(additions)} ({user_count} manual, {auto_count} auto-picked)",
-        f"",
-        f"─" * 50,
-    ]
-    
-    # List each day
-    for i in range(7):
-        day = start_date + timedelta(days=i)
-        day_str = day.isoformat()
-        day_name = day.strftime("%A, %b %d")
-        
-        day_additions = by_date.get(day_str, [])
-        
-        if day_additions:
-            for add in day_additions:
-                source_icon = "👤" if add.get("source") == "user" else "🤖"
-                lines.append(f"{day_name}: {source_icon} {add['track_name']} — {add['artist']}")
-        else:
-            lines.append(f"{day_name}: (no song)")
-    
-    lines.append(f"─" * 50)
-    lines.append(f"")
-    lines.append(f"👤 = manually added, 🤖 = auto-picked")
-    
-    # Add retry stats footnote if there were any retries this week
-    retry_stats = get_retry_stats_for_period(start_date, end_date)
-    if retry_stats["total_retries"] > 0:
-        total = retry_stats["total_retries"]
-        days = retry_stats["days_with_retries"]
-        by_type = retry_stats.get("by_error_type", {})
-        type_summary = ", ".join(f"{count} {etype}" for etype, count in sorted(by_type.items(), key=lambda x: -x[1]))
-        lines.append(f"")
-        lines.append(f"⚠ Spotify API retries this week: {total} across {days} day(s) ({type_summary})")
-    
-    plain_text = "\n".join(lines)
-    
-    # Build HTML version
-    html_lines = [
-        "<html><body style='font-family: -apple-system, BlinkMacSystemFont, sans-serif; max-width: 600px;'>",
-        "<h2>🎵 Song of the Day — Weekly Summary</h2>",
-        f"<p><strong>Playlist:</strong> {playlist_name}</p>",
-        f"<p><strong>Week of {start_date.strftime('%b %d')} – {end_date.strftime('%b %d, %Y')}</strong></p>",
-        f"<p>Total songs: {len(additions)} ({user_count} manual, {auto_count} auto-picked)</p>",
-        "<hr>",
-        "<table style='border-collapse: collapse; width: 100%;'>",
-    ]
-    
-    for i in range(7):
-        day = start_date + timedelta(days=i)
-        day_str = day.isoformat()
-        day_name = day.strftime("%A, %b %d")
-        
-        day_additions = by_date.get(day_str, [])
-        
-        if day_additions:
-            for add in day_additions:
-                source_icon = "👤" if add.get("source") == "user" else "🤖"
-                html_lines.append(
-                    f"<tr><td style='padding: 4px;'>{day_name}</td>"
-                    f"<td style='padding: 4px;'>{source_icon}</td>"
-                    f"<td style='padding: 4px;'><strong>{add['track_name']}</strong> — {add['artist']}</td></tr>"
-                )
-        else:
-            html_lines.append(
-                f"<tr><td style='padding: 4px;'>{day_name}</td>"
-                f"<td colspan='2' style='padding: 4px; color: #999;'>(no song)</td></tr>"
-            )
-    
-    html_lines.extend([
-        "</table>",
-        "<hr>",
-        "<p><small>👤 = manually added, 🤖 = auto-picked</small></p>",
-    ])
-    
-    if retry_stats["total_retries"] > 0:
-        total = retry_stats["total_retries"]
-        days = retry_stats["days_with_retries"]
-        by_type = retry_stats.get("by_error_type", {})
-        type_summary = ", ".join(f"{count} {etype}" for etype, count in sorted(by_type.items(), key=lambda x: -x[1]))
-        html_lines.append(
-            f"<p><small style='color: #996;'>⚠ Spotify API retries this week: "
-            f"{total} across {days} day(s) ({type_summary})</small></p>"
-        )
-    
-    html_lines.append("</body></html>")
-    
-    html_text = "\n".join(html_lines)
-    
-    return plain_text, html_text
+# Give up on a request after this many attempts, about 90 seconds apart
+MAX_REPLACEMENT_ATTEMPTS = 40
 
 
-def send_weekly_summary(config: Dict[str, Any], verbose: bool = True) -> int:
+class ReplacementFailed(Exception):
+    """A replacement can't be carried out, and retrying won't help."""
+
+
+def load_replace_settings() -> Optional[Dict[str, Any]]:
+    """Load the web endpoint's settings (shared by all profiles), or None if not set up."""
+    path = DEFAULT_BASE_DIR / "replace-links.json"
+    if not path.exists():
+        return None
+    with open(path, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def make_link_builder(day: date, playlist_track_ids: set):
     """
-    Generate and send the weekly summary email.
+    Return a function giving the "Add this song instead" URL for a track.
     
-    Returns exit code: 0 for success, 1 for error.
+    If links aren't set up or the signing secret can't be read, the function returns
+    None for every track, so the email still goes out, without icons.
     """
-    tz = pytz.timezone(config["timezone"])
-    today = get_today(tz)
-    profile_name = get_profile()
-    playlist_name = config.get('playlist_name', 'Song of the Day')
+    settings = load_replace_settings()
+    if settings is None:
+        return lambda track: None
+    try:
+        import boto3  # Only needed once links are set up
+        secret = boto3.client("ssm", region_name=settings["region"]).get_parameter(
+            Name=settings["secret_parameter"], WithDecryption=True)["Parameter"]["Value"]
+    except Exception as e:
+        print(f"  ⚠️ Leaving out replace links: {e}", file=sys.stderr)
+        return lambda track: None
     
-    if verbose:
-        print("Generating weekly summary...")
+    def link_for(track: Dict[str, Any]) -> str:
+        token = make_token(
+            secret, get_profile(), day.isoformat(), track["track_id"],
+            track["track_name"], track["artist"],
+            already_on_playlist=track["track_id"] in playlist_track_ids)
+        return f"{settings['url']}?t={token}"
     
-    plain_text, html_text = generate_weekly_summary(config, verbose=verbose, profile_name=profile_name)
+    return link_for
+
+
+@contextlib.contextmanager
+def playlist_lock():
+    """Keep finalize and replacements for one profile from running at the same time."""
+    with open(get_state_dir() / "playlist.lock", "w") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        yield
+
+
+def replace_song(sp, config: Dict[str, Any], request: Dict[str, Any]) -> str:
+    """
+    Put the requested song in the place of the one auto-added on request["date"].
     
-    if verbose:
-        print("\n" + plain_text + "\n")
+    Safe to repeat after a failure partway through. Returns a one-line description,
+    or raises ReplacementFailed.
+    """
+    additions = load_additions_log()
+    slot = next((a for a in reversed(additions) if a["date"] == request["date"]
+                 and a.get("source") in ("auto", "replaced")), None)
+    if slot is None:
+        raise ReplacementFailed(f"no song was chosen automatically on {request['date']}")
     
-    if not config.get("email_enabled"):
-        if verbose:
-            print("Email not enabled. To send this summary, configure email settings in config.json")
-        return 0
+    old_id, new_id = slot["track_id"], request["track_id"]
+    if old_id == new_id:
+        return f"{slot['track_name']} is already in place"
     
-    # Format profile prefix for subject
-    if profile_name and profile_name != "default":
-        profile_prefix = f"SotD [{profile_name}]:"
+    playlist_id = slot.get("playlist_id") or get_playlist_id(sp, config)
+    tracks = fetch_playlist_tracks(sp, playlist_id)
+    copies = [t for t in tracks if t["track_id"] == old_id]
+    if not copies:
+        slot["failed_replacement"] = {
+            "track_name": request["track_name"], "artist": request["artist"],
+            "reason": f"{slot['track_name']} is no longer on the playlist"}
+        slot.pop("pending", None)
+        save_additions_log(additions)
+        raise ReplacementFailed(slot["failed_replacement"]["reason"])
+    old = copies[-1]
+    
+    # Note the size first, so a retry can tell whether the new song already went in.
+    # The changes themselves aren't retried here: a request that timed out may have
+    # gone through, and only a fresh look at the playlist can tell.
+    pending = {"track_id": new_id, "count_before": len(tracks)}
+    if (slot.get("pending") or {}).get("track_id") == new_id:
+        pending = slot["pending"]
     else:
-        profile_prefix = "SotD:"
+        slot["pending"] = pending
+        save_additions_log(additions)
     
-    subject = f"🎵 {profile_prefix} Weekly Summary {playlist_name}"
+    old_position = old["position"]
+    already_added = len(tracks) > pending["count_before"] and any(
+        t["track_id"] == new_id and t["position"] == old_position - 1 for t in tracks)
+    if not already_added:
+        sp.playlist_add_items(
+            playlist_id, [f"spotify:track:{new_id}"], position=old_position)
+        old_position += 1
+    sp.playlist_remove_specific_occurrences_of_items(
+        playlist_id, [{"uri": f"spotify:track:{old_id}", "positions": [old_position]}])
     
-    if verbose:
-        print(f"Sending email to {config.get('email_to')}...")
+    # Spotify may ignore positions and remove every copy; put earlier ones back
+    after = fetch_playlist_tracks(sp, playlist_id)
+    if len(copies) > 1 and not any(t["track_id"] == old_id for t in after):
+        for copy in copies[:-1]:
+            retry_on_timeout(lambda: sp.playlist_add_items(
+                playlist_id, [f"spotify:track:{old_id}"], position=copy["position"]))
     
-    success = send_email(config, subject, plain_text, html_text, from_name="Song of the Day")
+    new = next((t for t in reversed(after) if t["track_id"] == new_id), request)
+    slot.setdefault("original", {
+        k: slot[k] for k in ("track_id", "track_name", "artist")})
+    slot.update(
+        track_id=new_id, track_name=new["track_name"], artist=new["artist"],
+        source="replaced", replaced_at=datetime.now(pytz.UTC).isoformat(),
+        replacement_unreported=True)
+    slot.pop("pending", None)
+    slot.pop("failed_replacement", None)
+    save_additions_log(additions)
+    return f"Replaced {slot['original']['track_name']} with {slot['track_name']}"
+
+
+def process_replacements(verbose: bool = True) -> int:
+    """
+    Carry out queued "Add this song instead" requests for all profiles.
     
-    if success:
-        if verbose:
-            print("✅ Weekly summary email sent!")
-        return 0
-    else:
-        print("❌ Failed to send weekly summary email", file=sys.stderr)
+    A request that fails for a passing reason stays on the queue, which offers it
+    again after about 90 seconds.
+    """
+    settings = load_replace_settings()
+    if settings is None:
+        print("Replace links are not set up (see replace_service/README.md)", file=sys.stderr)
         return 1
+    import boto3  # Only needed once links are set up
+    sqs = boto3.client("sqs", region_name=settings["region"])
+    
+    while True:
+        messages = sqs.receive_message(
+            QueueUrl=settings["queue_url"], MaxNumberOfMessages=1, WaitTimeSeconds=2,
+            AttributeNames=["ApproximateReceiveCount"],
+        ).get("Messages", [])
+        if not messages:
+            return 0
+        message = messages[0]
+        request = json.loads(message["Body"])
+        attempts = int(message["Attributes"]["ApproximateReceiveCount"])
+        
+        set_profile(request["profile"])
+        config = load_config()
+        label = f"[{request['profile']}] {request['track_name']} for {request['date']}"
+        try:
+            if reauth_pending():
+                raise ConnectionError("waiting for Spotify re-authorization")
+            with playlist_lock():
+                result = replace_song(get_spotify_client(), config, request)
+            if verbose:
+                print(f"✅ {label}: {result}")
+        except ReplacementFailed as e:
+            print(f"❌ {label}: {e}", file=sys.stderr)
+        except Exception as e:
+            passing = _is_transient(e) or isinstance(e, ConnectionError)
+            if passing and attempts < MAX_REPLACEMENT_ATTEMPTS:
+                print(f"⚠ {label}: will try again: {e}", file=sys.stderr)
+                continue
+            print(f"❌ {label}: {traceback.format_exc()}", file=sys.stderr)
+            if _is_invalid_grant(e):
+                handle_invalid_grant(config, context="--process-replacements")
+            else:
+                send_failure_email(config, str(e), context=f"Replacing a song: {label}")
+        sqs.delete_message(
+            QueueUrl=settings["queue_url"], ReceiptHandle=message["ReceiptHandle"])
 
 
 # =============================================================================
@@ -2536,7 +2258,6 @@ Examples:
   %(prog)s --finalize                   # Add song if none added today (run nightly)
   %(prog)s --dry-run                    # Test finalize without modifying playlist
   %(prog)s --finalize --print-email     # Print nightly report to stdout (no SMTP required)
-  %(prog)s --weekly-summary             # Email summary of this week's songs
   %(prog)s --profile dave-auto --poll   # Use a different profile
         """,
     )
@@ -2563,9 +2284,9 @@ Examples:
         help="Run finalize logic but don't actually add to playlist",
     )
     mode.add_argument(
-        "--weekly-summary",
+        "--process-replacements",
         action="store_true",
-        help="Generate and email a summary of this week's songs",
+        help="Carry out \"Add this song instead\" clicks for all profiles (run every minute)",
     )
     mode.add_argument(
         "--reauth",
@@ -2600,6 +2321,10 @@ Examples:
     if args.print_email and not (args.finalize or args.dry_run):
         parser.error("--print-email only applies with --finalize or --dry-run")
     verbose = not args.quiet
+    
+    # Requests name their own profile, so this mode doesn't load one here
+    if args.process_replacements:
+        return process_replacements(verbose=verbose)
     
     # Set profile before anything else
     set_profile(args.profile)
@@ -2666,16 +2391,14 @@ Examples:
         return 0
     
     elif args.finalize or args.dry_run:
-        return finalize_day(
-            sp,
-            config,
-            dry_run=args.dry_run,
-            verbose=verbose,
-            print_email=args.print_email,
-        )
-    
-    elif args.weekly_summary:
-        return send_weekly_summary(config, verbose=verbose)
+        with playlist_lock():
+            return finalize_day(
+                sp,
+                config,
+                dry_run=args.dry_run,
+                verbose=verbose,
+                print_email=args.print_email,
+            )
     
     return 0
 
