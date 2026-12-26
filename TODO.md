@@ -61,7 +61,7 @@ A daily script that ensures exactly one song is added to the "Dave Songs of the 
 | `--status --no-poll` | Manual | Show cached stats without polling (faster, for debugging) |
 | `--dry-run` | Manual | Run finalize logic but don't actually add to playlist |
 | `--print-email` | Manual | With `--finalize` or `--dry-run`: print nightly report to stdout (independent of `email_enabled`) |
-| `--weekly-summary` | Weekly via cron | Generate and email summary of week's songs (user vs auto) |
+| `--process-replacements` | Every minute via cron | Carry out "Add this song instead" clicks from the nightly email |
 
 ### 2. Local State Files
 
@@ -296,8 +296,8 @@ CRON_TZ=America/New_York
 # Nightly finalize at 11:55 PM Eastern
 55 23 * * * /path/to/venv/bin/python /path/to/song_of_the_day.py --finalize >> /var/log/spotify-tools/finalize.log 2>&1
 
-# Weekly summary email on Sundays at 9 AM Eastern
-0 9 * * 0 /path/to/venv/bin/python /path/to/song_of_the_day.py --weekly-summary >> /var/log/spotify-tools/summary.log 2>&1
+# Carry out "Add this song instead" clicks, for all profiles (see replace_service/README.md)
+* * * * * /path/to/venv/bin/python /path/to/song_of_the_day.py --process-replacements -q >> /var/log/spotify-tools/replacements.log 2>&1
 ```
 
 **Note:** 1-minute polling is needed to capture Spotify Jams, which don't show up in the recently-played API. This makes ~1,440 API calls/day, well within Spotify's limits.
@@ -342,7 +342,7 @@ runtime components together:
 - **Use a virtualenv** instead of the current global `~/.local` installs, and
   refresh the other deps (`requirements.txt`: python-dotenv, pytz, openai,
   requests; drop the `urllib3<2.0` pin once on Python ≥3.8).
-- **Re-point the 9 cron lines** (3 profiles × poll/finalize/weekly) at the venv
+- **Re-point the cron lines** (3 profiles × poll/finalize, plus replacements) at the venv
   Python, and **copy each profile's `.cache`** to the new box (default,
   dave-auto, edwin). See README "Headless Server (EC2) Setup".
 
@@ -412,7 +412,7 @@ spotify-tools/
 ### Phase 5: Polish ✅
 - [ ] Add `--backfill YYYY-MM-DD` mode to manually trigger for a past date
 - [x] Add email notification on failure (auto-sends if email configured)
-- [x] Add weekly summary email of songs added (`--weekly-summary`)
+- [x] ~~Add weekly summary email of songs added~~ (removed December 2026)
 - [x] Track user vs auto-added songs in additions.json
 - [x] Nightly email: warn when a recent playlist slot violates `cooldown_entries` (manual duplicate within the window)
 - [x] `--print-email` for `--finalize` / `--dry-run` to print nightly report to stdout independently of SMTP
